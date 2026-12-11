@@ -31,11 +31,19 @@ No dependencies: one Python file using only the standard library, plus one GitHu
 GH_TOKEN=$(gh auth token) DRY_RUN=true python sync_forks.py
 ```
 
+Tests run offline against a fake GitHub API (no token needed):
+
+```bash
+python -m unittest discover -s tests -v
+```
+
 ## Notes
 
 - It only touches each fork's **default branch**. Other branches are left alone.
 - Archived forks are skipped.
 - If a fork has its own commits, GitHub creates a merge commit. If the changes conflict, the fork is left untouched and listed in the tracking issue.
+- A fork only counts as **synced** once a re-check shows it is no longer behind (retried a few times, since GitHub's compare data can lag a few seconds). Anything still behind, or that can't be checked, goes into the tracking issue instead.
+- If a fork's default branch name differs from upstream's (for example `master` vs `main` after an upstream rename), the report says so. Fix it by renaming the fork's default branch to match.
 - GitHub pauses scheduled workflows in repos with no activity for 60 days. If that happens, re-enable the workflow from the Actions tab.
 
 ## What I learned

@@ -12,10 +12,13 @@ Standard library only. Configuration comes from environment variables:
   DRY_RUN       "true" to inspect and report without syncing
   EXCLUDE       comma-separated repo names to skip
   REPORT_REPO   owner/name to file the tracking issue in (optional)
+  VERIFY_TRIES  times to re-check a synced fork before flagging it (default 3)
+  VERIFY_DELAY  seconds between those re-checks (default 5)
 """
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -25,9 +28,14 @@ DRY_RUN = os.environ.get("DRY_RUN", "false").lower() == "true"
 EXCLUDE = {n.strip().lower() for n in os.environ.get("EXCLUDE", "").split(",") if n.strip()}
 REPORT_REPO = os.environ.get("REPORT_REPO", "")
 ISSUE_TITLE = "Fork sync: forks need attention"
+VERIFY_TRIES = max(1, int(os.environ.get("VERIFY_TRIES", "3")))
+VERIFY_DELAY = float(os.environ.get("VERIFY_DELAY", "5"))
+HTTP_TIMEOUT = 30
+HTTP_RETRIES = 3
 
 
 def api(method, path, body=None):
+    """Call the GitHub API. Retries network errors and 5xx; returns (status, payload, headers)."""
     req = urllib.request.Request(
         path if path.startswith("http") else API + path,
         method=method,
@@ -38,17 +46,27 @@ def api(method, path, body=None):
             "X-GitHub-Api-Version": "2022-11-28",
         },
     )
-    try:
-        with urllib.request.urlopen(req) as resp:
-            data = resp.read()
-            return resp.status, json.loads(data) if data else {}, resp.headers
-    except urllib.error.HTTPError as e:
-        data = e.read()
+    for attempt in range(HTTP_RETRIES):
+        last = attempt == HTTP_RETRIES - 1
         try:
-            payload = json.loads(data) if data else {}
-        except ValueError:
-            payload = {"message": data.decode(errors="replace")}
-        return e.code, payload, e.headers
+            with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+                data = resp.read()
+                return resp.status, json.loads(data) if data else {}, resp.headers
+        except urllib.error.HTTPError as e:
+            data = e.read()
+            try:
+                payload = json.loads(data) if data else {}
+            except ValueError:
+                payload = {"message": data.decode(errors="replace")}
+            if e.code >= 500 and not last:
+                time.sleep(2 ** attempt)
+                continue
+            return e.code, payload, e.headers
+        except (urllib.error.URLError, TimeoutError) as e:
+            if last:
+                return 0, {"message": f"network error: {e}"}, {}
+            time.sleep(2 ** attempt)
+    return 0, {"message": "unreachable"}, {}
 
 
 def list_forks():
@@ -66,23 +84,35 @@ def list_forks():
 
 
 def behind_by(fork):
-    """Commits the fork's default branch is missing from upstream, or None if unknown."""
+    """Return (commits behind upstream or None, parent repo or None, reason if unknown)."""
     status, repo, _ = api("GET", f"/repos/{fork['full_name']}")
     parent = repo.get("parent") if status == 200 else None
     if not parent:
-        return None, None
+        return None, None, "upstream not found (deleted or private)"
     # compare/BASE...HEAD: ahead_by counts upstream commits the fork doesn't have yet.
     fork_branch = f"{fork['owner']['login']}:{fork['default_branch']}"
     status, cmp, _ = api("GET", f"/repos/{parent['full_name']}/compare/{fork_branch}...{parent['default_branch']}")
     if status != 200:
-        return None, parent
-    return cmp.get("ahead_by"), parent
+        return None, parent, f"compare failed ({status}: {cmp.get('message', '')})"
+    return cmp.get("ahead_by"), parent, None
+
+
+def verify(fork):
+    """Re-check a just-synced fork, allowing for GitHub's compare cache to catch up."""
+    after, reason = None, None
+    for attempt in range(VERIFY_TRIES):
+        if attempt:
+            time.sleep(VERIFY_DELAY)
+        after, _, reason = behind_by(fork)
+        if after == 0:
+            return 0, None
+    return after, reason
 
 
 def sync(fork):
     status, body, _ = api("POST", f"/repos/{fork['full_name']}/merge-upstream", {"branch": fork["default_branch"]})
     if status == 200:
-        return "synced", body.get("merge_type", "")
+        return "synced", body
     if status == 409:
         return "conflict", body.get("message", "merge conflict")
     return "error", f"{status}: {body.get('message', '')}"
@@ -112,33 +142,61 @@ def main():
     rows, needs_attention = [], []
     counts = {"up to date": 0, "synced": 0, "would sync": 0, "needs attention": 0}
 
+    def flag(name, detail):
+        rows.append((name, "needs attention", detail))
+        needs_attention.append((name, detail))
+        counts["needs attention"] += 1
+
     for fork in forks:
         name = fork["full_name"]
-        behind, parent = behind_by(fork)
+        behind, parent, reason = behind_by(fork)
         if parent is None:
-            rows.append((name, "needs attention", "upstream not found (deleted or private)"))
-            needs_attention.append((name, "upstream not found"))
-            counts["needs attention"] += 1
+            flag(name, reason)
             continue
         if behind == 0:
             counts["up to date"] += 1
             continue
-        detail = f"{behind} commits behind" if behind is not None else "behind (count unknown)"
+        mismatch = fork["default_branch"] != parent["default_branch"]
+        branch_note = (
+            f"fork default branch is '{fork['default_branch']}' but upstream default is "
+            f"'{parent['default_branch']}'"
+            if mismatch
+            else ""
+        )
+        detail = f"{behind} commits behind" if behind is not None else f"behind count unknown, {reason}"
         if DRY_RUN:
-            rows.append((name, "would sync", detail))
+            rows.append((name, "would sync", "; ".join(filter(None, [detail, branch_note]))))
             counts["would sync"] += 1
             continue
 
         result, info = sync(fork)
-        if result == "synced":
-            after, _ = behind_by(fork)
-            verified = "verified" if after == 0 else f"still {after} behind"
-            rows.append((name, "synced", f"{detail}, {info}, {verified}"))
+        if result != "synced":
+            flag(name, "; ".join(filter(None, [info, branch_note])))
+            continue
+
+        merge_type = info.get("merge_type") or "none"
+        if merge_type == "none" and behind is None:
+            # Compare couldn't give a count, and GitHub says there is nothing to merge.
+            rows.append((name, "up to date", f"{reason}; merge-upstream reports nothing to merge"))
+            counts["up to date"] += 1
+            continue
+
+        after, after_reason = verify(fork)
+        if after == 0:
+            rows.append((name, "synced", f"{detail}, {merge_type}, verified"))
             counts["synced"] += 1
-        else:
-            rows.append((name, "needs attention", info))
-            needs_attention.append((name, info))
-            counts["needs attention"] += 1
+            continue
+
+        still = f"still {after} behind" if after is not None else f"could not verify ({after_reason})"
+        base = info.get("base_branch")
+        flag(
+            name,
+            "; ".join(filter(None, [
+                f"sync returned {merge_type} but {still}",
+                f"merged from {base}" if base else "",
+                branch_note,
+            ])),
+        )
 
     mode = "DRY RUN" if DRY_RUN else "LIVE"
     summary = [f"## Fork sync ({mode})", "", f"Checked **{len(forks)}** forks.", ""]
