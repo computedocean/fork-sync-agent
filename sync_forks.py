@@ -20,6 +20,7 @@ import os
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 API = "https://api.github.com"
@@ -83,18 +84,32 @@ def list_forks():
     return [f for f in forks if f["name"].lower() not in EXCLUDE]
 
 
+def upstream_branch(fork, parent):
+    """Upstream branch the fork's default branch tracks.
+
+    GitHub's merge-upstream syncs from the upstream branch with the same name, so compare
+    against that one. Only fall back to upstream's default if that branch doesn't exist.
+    """
+    branch = fork["default_branch"]
+    if branch == parent["default_branch"]:
+        return branch
+    status, _, _ = api("GET", f"/repos/{parent['full_name']}/branches/{urllib.parse.quote(branch, safe='')}")
+    return branch if status == 200 else parent["default_branch"]
+
+
 def behind_by(fork):
-    """Return (commits behind upstream or None, parent repo or None, reason if unknown)."""
+    """Return (commits behind or None, parent repo or None, upstream branch compared, reason if unknown)."""
     status, repo, _ = api("GET", f"/repos/{fork['full_name']}")
     parent = repo.get("parent") if status == 200 else None
     if not parent:
-        return None, None, "upstream not found (deleted or private)"
+        return None, None, None, "upstream not found (deleted or private)"
+    target = upstream_branch(fork, parent)
     # compare/BASE...HEAD: ahead_by counts upstream commits the fork doesn't have yet.
     fork_branch = f"{fork['owner']['login']}:{fork['default_branch']}"
-    status, cmp, _ = api("GET", f"/repos/{parent['full_name']}/compare/{fork_branch}...{parent['default_branch']}")
+    status, cmp, _ = api("GET", f"/repos/{parent['full_name']}/compare/{fork_branch}...{target}")
     if status != 200:
-        return None, parent, f"compare failed ({status}: {cmp.get('message', '')})"
-    return cmp.get("ahead_by"), parent, None
+        return None, parent, target, f"compare failed ({status}: {cmp.get('message', '')})"
+    return cmp.get("ahead_by"), parent, target, None
 
 
 def verify(fork):
@@ -103,7 +118,7 @@ def verify(fork):
     for attempt in range(VERIFY_TRIES):
         if attempt:
             time.sleep(VERIFY_DELAY)
-        after, _, reason = behind_by(fork)
+        after, _, _, reason = behind_by(fork)
         if after == 0:
             return 0, None
     return after, reason
@@ -149,18 +164,16 @@ def main():
 
     for fork in forks:
         name = fork["full_name"]
-        behind, parent, reason = behind_by(fork)
+        behind, parent, target, reason = behind_by(fork)
         if parent is None:
             flag(name, reason)
             continue
         if behind == 0:
             counts["up to date"] += 1
             continue
-        mismatch = fork["default_branch"] != parent["default_branch"]
         branch_note = (
-            f"fork default branch is '{fork['default_branch']}' but upstream default is "
-            f"'{parent['default_branch']}'"
-            if mismatch
+            f"upstream has no '{fork['default_branch']}' branch, compared against its default '{target}'"
+            if target != fork["default_branch"]
             else ""
         )
         detail = f"{behind} commits behind" if behind is not None else f"behind count unknown, {reason}"
