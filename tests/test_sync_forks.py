@@ -39,14 +39,18 @@ class FakeGitHub:
     compare: name -> list of (status, ahead_by) returned in order (last one repeats),
              or name -> {upstream branch: that list}
     upstream_branches: name -> branch names that exist upstream (besides its default)
+    renamed: name -> {old upstream branch name: its new name}; GitHub answers a lookup of
+             the old name with the renamed branch instead of a 404
     merge:   name -> (status, body)
     parent_branch: name -> upstream default branch
     """
 
-    def __init__(self, forks, compare, merge, parent_branch=None, issues=None, upstream_branches=None):
+    def __init__(self, forks, compare, merge, parent_branch=None, issues=None, upstream_branches=None,
+                 renamed=None):
         self.forks, self.compare, self.merge = forks, compare, merge
         self.parent_branch = parent_branch or {}
         self.upstream_branches = upstream_branches or {}
+        self.renamed = renamed or {}
         self.issues = issues or []
         self.calls = []
 
@@ -62,7 +66,11 @@ class FakeGitHub:
             return 200, {}, {}
         if "/branches/" in path:
             name, branch = path.split("/")[3], path.split("/branches/")[1]
-            return (200, {}, {}) if branch in self.upstream_branches.get(name, ()) else (404, {}, {})
+            if branch in self.renamed.get(name, {}):
+                return 200, {"name": self.renamed[name][branch]}, {}
+            if branch in self.upstream_branches.get(name, ()):
+                return 200, {"name": branch}, {}
+            return 404, {}, {}
         if "/compare/" in path:
             name = path.split("/")[3]
             seq = self.compare[name]
@@ -142,6 +150,14 @@ class SyncForksTests(unittest.TestCase):
         run(gh)
         self.assertIn("upstream has no 'master' branch, compared against its default 'main'",
                       issue_body(gh)["body"])
+
+    def test_renamed_upstream_branch_is_not_mistaken_for_a_match(self):  # suna: upstream renamed main -> dev
+        gh = FakeGitHub([fork("suna", branch="main")], {"suna": {"dev": [(200, 0)], "main": [(404, None)]}},
+                        {}, parent_branch={"suna": "dev"}, renamed={"suna": {"main": "dev"}})
+        out = run(gh)
+        self.assertIn("up to date: **1**", out)
+        self.assertNotIn("needs attention", out)
+        self.assertFalse(any(p.endswith("merge-upstream") for _, p, _ in gh.calls))
 
     def test_conflict_needs_attention(self):
         gh = FakeGitHub([fork("c")], {"c": [(200, 3)]}, {"c": (409, {"message": "merge conflict"})})
