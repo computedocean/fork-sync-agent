@@ -89,12 +89,17 @@ def upstream_branch(fork, parent):
 
     GitHub's merge-upstream syncs from the upstream branch with the same name, so compare
     against that one. Only fall back to upstream's default if that branch doesn't exist.
+
+    A renamed branch still answers under its old name (GitHub redirects to the new one),
+    but compare does not follow that redirect. So the branch only counts as existing if
+    the name that comes back is the one asked for.
     """
     branch = fork["default_branch"]
     if branch == parent["default_branch"]:
         return branch
-    status, _, _ = api("GET", f"/repos/{parent['full_name']}/branches/{urllib.parse.quote(branch, safe='')}")
-    return branch if status == 200 else parent["default_branch"]
+    status, found, _ = api("GET", f"/repos/{parent['full_name']}/branches/{urllib.parse.quote(branch, safe='')}")
+    exists = status == 200 and found.get("name") == branch
+    return branch if exists else parent["default_branch"]
 
 
 def behind_by(fork):
