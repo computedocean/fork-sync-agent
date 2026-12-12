@@ -43,7 +43,7 @@ python -m unittest discover -s tests -v
 - Archived forks are skipped.
 - If a fork has its own commits, GitHub creates a merge commit. If the changes conflict, the fork is left untouched and listed in the tracking issue.
 - A fork only counts as **synced** once a re-check shows it is no longer behind (retried a few times, since GitHub's compare data can lag a few seconds). Anything still behind, or that can't be checked, goes into the tracking issue instead.
-- If a fork's default branch name differs from upstream's (for example `master` vs `main` after an upstream rename), the report says so. Fix it by renaming the fork's default branch to match.
+- Each fork is compared with the upstream branch of the **same name** as the fork's default branch (for example, your `dev` against upstream's `dev`), because that is the branch GitHub syncs from. Only if upstream has no such branch does it compare against upstream's default, and the report then says so.
 - GitHub pauses scheduled workflows in repos with no activity for 60 days. If that happens, re-enable the workflow from the Actions tab.
 
 ## What I learned

@@ -36,14 +36,17 @@ def fork(name, branch="main"):
 class FakeGitHub:
     """Scriptable stand-in for sync_forks.api.
 
-    compare: name -> list of (status, ahead_by) returned in order (last one repeats)
+    compare: name -> list of (status, ahead_by) returned in order (last one repeats),
+             or name -> {upstream branch: that list}
+    upstream_branches: name -> branch names that exist upstream (besides its default)
     merge:   name -> (status, body)
     parent_branch: name -> upstream default branch
     """
 
-    def __init__(self, forks, compare, merge, parent_branch=None, issues=None):
+    def __init__(self, forks, compare, merge, parent_branch=None, issues=None, upstream_branches=None):
         self.forks, self.compare, self.merge = forks, compare, merge
         self.parent_branch = parent_branch or {}
+        self.upstream_branches = upstream_branches or {}
         self.issues = issues or []
         self.calls = []
 
@@ -57,9 +60,14 @@ class FakeGitHub:
                 return 200, {"parent": {"full_name": f"up/{name}",
                                         "default_branch": self.parent_branch.get(name, "main")}}, {}
             return 200, {}, {}
+        if "/branches/" in path:
+            name, branch = path.split("/")[3], path.split("/branches/")[1]
+            return (200, {}, {}) if branch in self.upstream_branches.get(name, ()) else (404, {}, {})
         if "/compare/" in path:
             name = path.split("/")[3]
             seq = self.compare[name]
+            if isinstance(seq, dict):
+                seq = seq[path.split("...")[1]]
             status, ahead = seq.pop(0) if len(seq) > 1 else seq[0]
             return (status, {"ahead_by": ahead}, {}) if status == 200 else (status, {"message": "boom"}, {})
         if path.endswith("/merge-upstream"):
@@ -120,11 +128,20 @@ class SyncForksTests(unittest.TestCase):
         run(gh)
         self.assertIn("could not verify", issue_body(gh)["body"])
 
-    def test_branch_mismatch_is_named_in_report(self):
-        gh = FakeGitHub([fork("old", branch="master")], {"old": [(200, 5)]},
-                        {"old": (200, {"merge_type": "fast-forward"})}, parent_branch={"old": "main"})
+    def test_compares_against_same_named_upstream_branch(self):  # utopia: fork 'dev', upstream default 'main'
+        gh = FakeGitHub([fork("utopia", branch="dev")], {"utopia": {"dev": [(200, 0)], "main": [(200, 5)]}},
+                        {}, parent_branch={"utopia": "main"}, upstream_branches={"utopia": {"dev"}})
+        out = run(gh)
+        self.assertIn("up to date: **1**", out)
+        self.assertNotIn("needs attention", out)
+        self.assertFalse(any(p.endswith("merge-upstream") for _, p, _ in gh.calls))
+
+    def test_falls_back_to_upstream_default_when_branch_missing(self):
+        gh = FakeGitHub([fork("old", branch="master")], {"old": {"main": [(200, 5)]}},
+                        {"old": (200, {"merge_type": "none"})}, parent_branch={"old": "main"})
         run(gh)
-        self.assertIn("'master' but upstream default is 'main'", issue_body(gh)["body"])
+        self.assertIn("upstream has no 'master' branch, compared against its default 'main'",
+                      issue_body(gh)["body"])
 
     def test_conflict_needs_attention(self):
         gh = FakeGitHub([fork("c")], {"c": [(200, 3)]}, {"c": (409, {"message": "merge conflict"})})
