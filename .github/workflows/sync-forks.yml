@@ -36,3 +36,12 @@ jobs:
           EXCLUDE: ${{ vars.FORK_SYNC_EXCLUDE }}
           REPORT_REPO: ${{ github.repository }}
         run: python sync_forks.py
+
+      # The ops board on the profile README shows this agent's numbers. Rebuild
+      # it right away, so it never shows a count that predates this sync.
+      - name: Tell the ops board to refresh
+        if: ${{ !inputs.dry_run }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.FORK_SYNC_TOKEN }}
+        run: gh api "repos/${{ github.repository_owner }}/Computedocean/dispatches" -f event_type=forks-synced
